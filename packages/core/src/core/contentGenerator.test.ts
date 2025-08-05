@@ -60,6 +60,111 @@ describe('createContentGenerator', () => {
     });
     expect(generator).toBe((mockGenerator as GoogleGenAI).models);
   });
+
+  it('should create AI SDK content generator when plugin is available', async () => {
+    const mockGenerator = {
+      generateContent: vi.fn(),
+      generateContentStream: vi.fn(),
+      countTokens: vi.fn(),
+      embedContent: vi.fn(),
+    };
+
+    // Mock the dynamic import of the AI SDK provider
+    const mockAISDKProvider = {
+      createContentGenerator: vi.fn().mockResolvedValue(mockGenerator),
+    };
+
+    // Mock require.resolve to succeed
+    const originalRequire = require;
+    global.require = Object.assign(vi.fn(), {
+      resolve: vi.fn(() => '/path/to/module'),
+    });
+
+    // Mock dynamic import
+    vi.doMock('@google/gemini-cli-ai-sdk-provider', () => mockAISDKProvider);
+
+    const generator = await createContentGenerator(
+      {
+        model: 'gpt-4o',
+        authType: AuthType.USE_AI_SDK,
+        provider: 'openai',
+        apiKey: 'sk-test-key',
+      },
+      mockConfig,
+    );
+
+    expect(mockAISDKProvider.createContentGenerator).toHaveBeenCalledWith({
+      model: 'gpt-4o',
+      authType: AuthType.USE_AI_SDK,
+      provider: 'openai',
+      apiKey: 'sk-test-key',
+    });
+    expect(generator).toBe(mockGenerator);
+
+    global.require = originalRequire;
+  });
+
+  it('should throw error when AI SDK provider plugin is not available', async () => {
+    // Mock require.resolve to throw
+    const originalRequire = require;
+    global.require = Object.assign(vi.fn(), {
+      resolve: vi.fn(() => {
+        throw new Error('Cannot resolve module');
+      }),
+    });
+
+    // Mock the dynamic import to also fail
+    vi.doMock('@google/gemini-cli-ai-sdk-provider', async () => {
+      throw new Error('Cannot resolve module');
+    });
+
+    await expect(
+      createContentGenerator(
+        {
+          model: 'gpt-4o',
+          authType: AuthType.USE_AI_SDK,
+          provider: 'openai',
+          apiKey: 'sk-test-key',
+        },
+        mockConfig,
+      )
+    ).rejects.toThrow('AI SDK provider not available');
+
+    global.require = originalRequire;
+    vi.doUnmock('@google/gemini-cli-ai-sdk-provider');
+  });
+
+  it('should throw error when AI SDK provider is invalid', async () => {
+    // Mock require.resolve to succeed
+    const originalRequire = require;
+    global.require = Object.assign(vi.fn(), {
+      resolve: vi.fn(() => '/path/to/module'),
+    });
+
+    // Mock dynamic import to return invalid plugin
+    const mockInvalidProvider = {
+      // Missing createContentGenerator function
+      default: {
+        // Empty default export without createContentGenerator
+      }
+    };
+    vi.doMock('@google/gemini-cli-ai-sdk-provider', () => Promise.resolve(mockInvalidProvider));
+
+    await expect(
+      createContentGenerator(
+        {
+          model: 'gpt-4o',
+          authType: AuthType.USE_AI_SDK,
+          provider: 'openai',
+          apiKey: 'sk-test-key',
+        },
+        mockConfig,
+      )
+    ).rejects.toThrow('AI SDK provider not available');
+
+    global.require = originalRequire;
+    vi.doUnmock('@google/gemini-cli-ai-sdk-provider');
+  });
 });
 
 describe('createContentGeneratorConfig', () => {
@@ -135,5 +240,130 @@ describe('createContentGeneratorConfig', () => {
     );
     expect(config.apiKey).toBeUndefined();
     expect(config.vertexai).toBeUndefined();
+  });
+
+  describe('USE_AI_SDK configuration', () => {
+    it('should configure for OpenAI provider with defaults', async () => {
+      process.env.OPENAI_API_KEY = 'sk-test-key';
+      delete process.env.AI_PROVIDER;
+      delete process.env.AI_MODEL;
+
+      const config = await createContentGeneratorConfig(
+        mockConfig,
+        AuthType.USE_AI_SDK,
+      );
+
+      expect(config.provider).toBe('openai');
+      expect(config.apiKey).toBe('sk-test-key');
+      expect(config.model).toBe('gemini-pro'); // From mockConfig.getModel()
+    });
+
+    it('should configure for Anthropic provider', async () => {
+      process.env.AI_PROVIDER = 'anthropic';
+      process.env.ANTHROPIC_API_KEY = 'sk-ant-test';
+      process.env.AI_MODEL = 'claude-3-5-sonnet';
+
+      const config = await createContentGeneratorConfig(
+        mockConfig,
+        AuthType.USE_AI_SDK,
+      );
+
+      expect(config.provider).toBe('anthropic');
+      expect(config.apiKey).toBe('sk-ant-test');
+      expect(config.model).toBe('gemini-pro'); // config.getModel() takes precedence
+    });
+
+    it('should use AI_MODEL when config.getModel() returns null', async () => {
+      const mockConfigWithoutModel = {
+        ...mockConfig,
+        getModel: vi.fn().mockReturnValue(null),
+      } as unknown as Config;
+
+      process.env.AI_PROVIDER = 'openai';
+      process.env.OPENAI_API_KEY = 'sk-test';
+      process.env.AI_MODEL = 'gpt-4';
+
+      const config = await createContentGeneratorConfig(
+        mockConfigWithoutModel,
+        AuthType.USE_AI_SDK,
+      );
+
+      expect(config.model).toBe('gpt-4');
+    });
+
+    it('should fall back to default model when neither config nor env are set', async () => {
+      const mockConfigWithoutModel = {
+        ...mockConfig,
+        getModel: vi.fn().mockReturnValue(null),
+      } as unknown as Config;
+
+      process.env.AI_PROVIDER = 'openai';
+      process.env.OPENAI_API_KEY = 'sk-test';
+      delete process.env.AI_MODEL;
+
+      const config = await createContentGeneratorConfig(
+        mockConfigWithoutModel,
+        AuthType.USE_AI_SDK,
+      );
+
+      expect(config.model).toBe('gpt-4o-mini');
+    });
+
+    it('should configure custom base URL when provided', async () => {
+      process.env.AI_PROVIDER = 'openai';
+      process.env.OPENAI_API_KEY = 'sk-test';
+      process.env.AI_BASE_URL = 'https://custom-api.example.com';
+
+      const config = await createContentGeneratorConfig(
+        mockConfig,
+        AuthType.USE_AI_SDK,
+      );
+
+      expect(config.baseURL).toBe('https://custom-api.example.com');
+    });
+
+    it('should use generic AI_API_KEY for unknown providers', async () => {
+      process.env.AI_PROVIDER = 'unknown-provider';
+      process.env.AI_API_KEY = 'generic-key';
+
+      const config = await createContentGeneratorConfig(
+        mockConfig,
+        AuthType.USE_AI_SDK,
+      );
+
+      expect(config.provider).toBe('unknown-provider');
+      expect(config.apiKey).toBe('generic-key');
+    });
+
+    it('should configure for all supported providers', async () => {
+      const providers = [
+        { name: 'openai', key: 'OPENAI_API_KEY', value: 'sk-test' },
+        { name: 'anthropic', key: 'ANTHROPIC_API_KEY', value: 'sk-ant-test' },
+        { name: 'google', key: 'GOOGLE_GENERATIVE_AI_API_KEY', value: 'google-test' },
+        { name: 'xai', key: 'XAI_API_KEY', value: 'xai-test' },
+      ];
+
+      for (const provider of providers) {
+        // Clear env
+        delete process.env.AI_PROVIDER;
+        delete process.env.OPENAI_API_KEY;
+        delete process.env.ANTHROPIC_API_KEY;
+        delete process.env.GOOGLE_GENERATIVE_AI_API_KEY;
+        delete process.env.XAI_API_KEY;
+        delete process.env.AI_API_KEY;
+
+        // Set provider specific env
+        process.env.AI_PROVIDER = provider.name;
+        process.env[provider.key] = provider.value;
+
+        const config = await createContentGeneratorConfig(
+          mockConfig,
+          AuthType.USE_AI_SDK,
+        );
+
+        expect(config.provider).toBe(provider.name);
+        expect(config.apiKey).toBe(provider.value);
+      }
+    });
   });
 });
